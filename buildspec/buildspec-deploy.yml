@@ -1,0 +1,100 @@
+version: 0.2
+
+env:
+  variables:
+    DOCKER_BUILDKIT: "1"
+
+phases:
+  install:
+    runtime-versions:
+      java: corretto17
+      nodejs: 18
+    commands:
+      # Install kubectl
+      - curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+      - chmod +x kubectl && mv kubectl /usr/local/bin/
+      # Install Helm
+      - curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+  pre_build:
+    commands:
+      - echo "Logging in to Amazon ECR..."
+      - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+      - IMAGE_TAG=${COMMIT_HASH:-latest}
+      - ECR_BASE=$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$PROJECT_NAME
+
+  build:
+    commands:
+      - echo "Building Calculator Service..."
+      - cd microservices/calculator
+      - docker build -t $ECR_BASE/calculator:$IMAGE_TAG -t $ECR_BASE/calculator:latest .
+      - docker push $ECR_BASE/calculator:$IMAGE_TAG
+      - docker push $ECR_BASE/calculator:latest
+      - cd ../..
+
+      - echo "Building Weather Service..."
+      - cd microservices/weather
+      - docker build -t $ECR_BASE/weather:$IMAGE_TAG -t $ECR_BASE/weather:latest .
+      - docker push $ECR_BASE/weather:$IMAGE_TAG
+      - docker push $ECR_BASE/weather:latest
+      - cd ../..
+
+      - echo "Building Live Traffic Service..."
+      - cd microservices/live-traffic
+      - docker build -t $ECR_BASE/live-traffic:$IMAGE_TAG -t $ECR_BASE/live-traffic:latest .
+      - docker push $ECR_BASE/live-traffic:$IMAGE_TAG
+      - docker push $ECR_BASE/live-traffic:latest
+      - cd ../..
+
+      - echo "Building Frontend..."
+      - cd frontend
+      - docker build -t $ECR_BASE/frontend:$IMAGE_TAG -t $ECR_BASE/frontend:latest .
+      - docker push $ECR_BASE/frontend:$IMAGE_TAG
+      - docker push $ECR_BASE/frontend:latest
+      - cd ..
+
+  post_build:
+    commands:
+      - echo "Configuring kubectl for EKS..."
+      - aws eks update-kubeconfig --region $AWS_REGION --name $EKS_CLUSTER_NAME
+
+      - echo "Applying Kubernetes namespace and RBAC..."
+      - kubectl apply -f kubernetes/namespace-rbac.yaml
+
+      - echo "Deploying services with Helm..."
+      - |
+        helm upgrade --install calculator helm-charts/calculator \
+          --namespace microservices \
+          --set image.repository=$ECR_BASE/calculator \
+          --set image.tag=$IMAGE_TAG \
+          --wait --timeout 5m
+      - |
+        helm upgrade --install weather helm-charts/weather \
+          --namespace microservices \
+          --set image.repository=$ECR_BASE/weather \
+          --set image.tag=$IMAGE_TAG \
+          --wait --timeout 5m
+      - |
+        helm upgrade --install live-traffic helm-charts/live-traffic \
+          --namespace microservices \
+          --set image.repository=$ECR_BASE/live-traffic \
+          --set image.tag=$IMAGE_TAG \
+          --wait --timeout 5m
+      - |
+        helm upgrade --install frontend helm-charts/frontend \
+          --namespace microservices \
+          --set image.repository=$ECR_BASE/frontend \
+          --set image.tag=$IMAGE_TAG \
+          --wait --timeout 5m
+
+      - echo "Deployment complete!"
+      - kubectl get pods -n microservices
+      - kubectl get svc -n microservices
+      - echo "Frontend URL:"
+      - kubectl get svc frontend-service -n microservices -o jsonpath='{.status.loadBalancer.ingress[0].hostname}'
+
+cache:
+  paths:
+    - '/root/.m2/**/*'
+    - '/root/.npm/**/*'
